@@ -165,11 +165,16 @@ pub(crate) fn apply_tokenizer<'t, 'z>(
 where
     't: 'z,
 {
-    tokenizer.pipe(text).flat_map(|sentence| {
+    // Only token boundaries are needed here, so skip `pipe`'s rule based
+    // disambiguation: it only refines part-of-speech tags, never token text,
+    // spans or whitespace, and is super-linear in sentence length, which made
+    // single long Markdown "sentences" (tables, lists) take tens of seconds.
+    tokenizer.sentencize(text).flat_map(|sentence| {
         let mut backlog: Vec<Range> = Vec::with_capacity(4);
         let mut acc = Vec::with_capacity(32);
         let mut iter = sentence
             .into_iter()
+            .map(nlprule::types::IncompleteToken::into_token)
             .filter(|token| !token.span().char().is_empty())
             .peekable();
 

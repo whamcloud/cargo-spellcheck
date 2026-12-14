@@ -2,6 +2,51 @@ use crate::sub_chars;
 
 use super::*;
 
+/// `apply_tokenizer` skips disambiguation; it must not change any token.
+#[test]
+fn sentencize_tokens_match_full_pipe() {
+    let tok = tokenizer::<PathBuf>(None).unwrap();
+    for text in [
+        "It isn't that different. Second sentence, with ink!'s (and 'ticks').",
+        "Use the `foo-bar` flag; e.g. 3.5 GB/s - see https://example.com/x?y=1.",
+        "| key | value |\n|-----|-------|\n| a | b |\n| emf-node | 42% |",
+        "Füße, naïve café — 🐡 emojis… and \"quotes\" [7f] done.",
+    ] {
+        let piped = tok
+            .pipe(text)
+            .flat_map(|sentence| {
+                sentence
+                    .into_iter()
+                    .map(|t| {
+                        (
+                            t.span().clone(),
+                            t.word().as_str().to_owned(),
+                            t.has_space_before(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let sentencized = tok
+            .sentencize(text)
+            .flat_map(|sentence| {
+                sentence
+                    .into_iter()
+                    .map(nlprule::types::IncompleteToken::into_token)
+                    .map(|t| {
+                        (
+                            t.span().clone(),
+                            t.word().as_str().to_owned(),
+                            t.has_space_before(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(piped, sentencized, "{text}");
+    }
+}
+
 #[test]
 fn tokenize_for_abbrev_sentence() {
     let tok = tokenizer::<PathBuf>(None).unwrap();
