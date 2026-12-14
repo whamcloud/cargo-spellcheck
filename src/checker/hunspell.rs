@@ -518,7 +518,9 @@ fn obtain_suggestions<'s>(
         Some(Verdict::Accepted) => return Ok(()),
         Some(Verdict::Rejected(replacements)) => replacements,
         None => {
-            let verdict = judge(context, hunspell, &word, &range)?;
+            let Some(verdict) = judge(context, hunspell, &word, &range)? else {
+                return Ok(());
+            };
             verdicts.insert(&word, verdict.clone());
             match verdict {
                 Verdict::Accepted => return Ok(()),
@@ -537,17 +539,35 @@ fn obtain_suggestions<'s>(
 }
 
 /// Decide on `word` with the dictionaries and the quirks.
+///
+/// Returns `None` without a verdict if the word would be rejected but
+/// `range` maps to no reportable span, since then the expensive `suggest`
+/// cannot affect the outcome.
 fn judge(
     context: &SuggestionContext<'_, '_>,
     hunspell: &HunspellSafe,
     word: &str,
     range: &Range,
-) -> Result<Verdict> {
+) -> Result<Option<Verdict>> {
     if let CheckResult::FoundInDictionary = hunspell.check(word)? {
         log::trace!("Found a match for word (plain range: {range:?}): >{word}<",);
-        return Ok(Verdict::Accepted);
+        return Ok(Some(Verdict::Accepted));
     }
     log::trace!("No match for word (plain range: {range:?}): >{word}<");
+    // The emoji quirk does not depend on the replacements, decide before `suggest`.
+    if context.accepted_by_quirks(word, &[]) {
+        return Ok(Some(Verdict::Accepted));
+    }
+    // Inline code is kept in the plain text as an alias, so tokens can land
+    // here that map to no reportable span. Their suggestions would be
+    // dropped, so skip `suggest`. Not cached: the same word may be
+    // reportable elsewhere.
+    if context.plain.find_spans(range.clone()).is_empty() {
+        log::trace!(
+            "No reportable span for word (plain range: {range:?}): >{word}<, skipping suggestions"
+        );
+        return Ok(None);
+    }
     // get rid of single character suggestions
     let replacements = Vec::from_iter(hunspell.suggest(word)?.into_iter().filter(|x| x.len() > 1));
     // single char suggestions tend to be useless
@@ -555,7 +575,7 @@ fn judge(
     log::debug!(target: "hunspell", "{word} --{{suggest}}--> {replacements:?}");
 
     if context.accepted_by_quirks(word, &replacements) {
-        return Ok(Verdict::Accepted);
+        return Ok(Some(Verdict::Accepted));
     }
-    Ok(Verdict::Rejected(Arc::new(replacements)))
+    Ok(Some(Verdict::Rejected(Arc::new(replacements))))
 }

@@ -464,3 +464,31 @@ fn cached_verdicts_reproduce_uncached_suggestions() {
     assert_eq!(first, cached);
     assert_eq!(first, fresh);
 }
+
+#[test]
+fn words_without_reportable_spans_skip_suggestions_and_stay_uncached() {
+    let dictionary = TestDictionary::new();
+    let check = |checker: &HunspellChecker, source: &str| {
+        let documents =
+            crate::Documentation::load_from_str(ContentOrigin::TestEntityRust, source, true, false);
+        let (origin, chunks) = documents.iter().next().unwrap();
+        checker
+            .check(origin, chunks)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.checked_word.unwrap())
+            .collect::<Vec<_>>()
+    };
+
+    // Inline code is only an alias in the plain text, so it maps to no span.
+    let checker = HunspellChecker::new(&dictionary.config()).unwrap();
+    assert!(check(&checker, "/// Test `Tsset` yet.\nstruct Example;").is_empty());
+    assert_matches::assert_matches!(checker.verdicts.get("Tsset"), None);
+
+    // The same word outside of inline code is still judged and reported.
+    assert_eq!(
+        check(&checker, "/// Test `Tsset` yet Tsset.\nstruct Example;"),
+        vec!["Tsset".to_owned()]
+    );
+    assert_matches::assert_matches!(checker.verdicts.get("Tsset"), Some(Verdict::Rejected(_)));
+}
