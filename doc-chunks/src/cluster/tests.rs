@@ -1208,7 +1208,8 @@ fn recovery_keeps_siblings_after_a_rejected_generic_header() {
     let parameters =
         Vec::from_iter((0..parameter_count).map(|index| format!("Link{index}"))).join(", ");
     let source = format!(
-        r#"#[cfg(any())]
+        r#"/// Wide generic owner.
+#[cfg(any())]
 fn wide<{parameters}>() {{}}
 /// Independent generic neighbor.
 fn independent() {{}}
@@ -1225,6 +1226,21 @@ fn following() {{}}"#
     assert_eq!(clusters.warnings().len(), expected_warning_count);
     assert_eq!(clusters.warnings()[0].kind, expected_kind);
     assert_extracted_documentation(&source, clusters, &expected_texts);
+}
+
+/// A rejected header that skips no documentation recovers without a warning.
+#[test]
+fn undocumented_rejected_header_recovers_silently() {
+    let parameter_count = 140;
+    let parameters =
+        Vec::from_iter((0..parameter_count).map(|index| format!("Link{index}"))).join(", ");
+    let source = format!(
+        r#"fn wide<{parameters}>() {{ let _ = 1; }}
+/// Independent generic neighbor.
+fn independent() {{}}"#
+    );
+    let expected_texts = ["Independent generic neighbor."];
+    assert_documentation(&source, &expected_texts);
 }
 
 /// Recovery ignores generic commas but releases the failed field's guard at its own comma.

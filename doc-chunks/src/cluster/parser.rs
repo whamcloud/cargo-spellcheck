@@ -47,6 +47,8 @@ struct PendingOwner {
     header: TokenStream,
     attribute_style: Option<AttributeStyle>,
     recovery: Option<OwnerRecovery>,
+    /// A limit that skipped an undocumented owner, reported only if recovery skips documentation.
+    deferred_limit: Option<ParsingLimit>,
 }
 
 impl PendingOwner {
@@ -56,6 +58,7 @@ impl PendingOwner {
             header: TokenStream::new(),
             attribute_style: None,
             recovery: None,
+            deferred_limit: None,
         }
     }
 
@@ -67,7 +70,12 @@ impl PendingOwner {
         let Some(limit) = parsing_limit(&self.header) else {
             return false;
         };
-        self.documentation.reject(limit);
+        // Without documentation the skip loses nothing unless recovery passes over some.
+        if self.documentation.has_fragments() {
+            self.documentation.reject(limit);
+        } else {
+            self.deferred_limit = Some(limit);
+        }
         self.recovery = Some(OwnerRecovery::new(scope, &self.header));
         self.header = TokenStream::new();
         true
@@ -121,8 +129,15 @@ impl Parser<'_> {
             if let Some(recovery) = &mut pending.recovery {
                 let at_attribute =
                     recovery.generic_depth == 0 && attribute_prefix(&tokens).is_some();
-                if !at_attribute && !recovery.boundary(&tokens.pop_front().unwrap()) {
-                    continue;
+                if !at_attribute {
+                    let tree = tokens.pop_front().unwrap();
+                    if pending.deferred_limit.is_some() && contains_documentation(&tree) {
+                        let limit = pending.deferred_limit.take().unwrap();
+                        pending.documentation.reject(limit);
+                    }
+                    if !recovery.boundary(&tree) {
+                        continue;
+                    }
                 }
                 self.finish_owner(&mut pending, &enclosing);
                 continue;
@@ -190,6 +205,26 @@ impl Parser<'_> {
 enum AttributeStyle {
     Inner,
     Outer,
+}
+
+/// Find a `doc` or `cfg_attr` attribute anywhere in `tree`, without recursing on nesting depth.
+fn contains_documentation(tree: &TokenTree) -> bool {
+    let mut pending = vec![tree.clone()];
+    while let Some(tree) = pending.pop() {
+        let TokenTree::Group(group) = tree else {
+            continue;
+        };
+        let attribute = group.delimiter() == Delimiter::Bracket
+            && matches!(
+                group.stream().into_iter().next(),
+                Some(TokenTree::Ident(ident)) if ident == "doc" || ident == "cfg_attr"
+            );
+        if attribute {
+            return true;
+        }
+        pending.extend(group.stream());
+    }
+    false
 }
 
 /// Inspect an attribute prefix without consuming unrelated token groups.

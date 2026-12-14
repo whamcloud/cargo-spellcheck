@@ -135,6 +135,11 @@ impl OwnerDocumentation {
         self.parsing_limited
     }
 
+    /// Whether a skip of this owner would lose documentation, including unsupported fragments.
+    pub(super) fn has_fragments(&self) -> bool {
+        !self.fragments.is_empty() || !self.unsupported.is_empty()
+    }
+
     pub(super) fn reject(&mut self, limit: super::limits::ParsingLimit) {
         self.unsupported.push(limit.warning());
         self.parsing_limited = true;
