@@ -71,23 +71,43 @@ impl<'s> SuggestionContext<'_, 's> {
         replacements: Vec<String>,
         acc: &mut Vec<Suggestion<'s>>,
     ) {
+        if self.accepted_by_quirks(&word, &replacements) {
+            return;
+        }
+        self.push_spelling_suggestions(detector, word, range, replacements, acc);
+    }
+
+    /// Whether the quirks accept a word the dictionary does not contain.
+    fn accepted_by_quirks(&self, word: &str, replacements: &[String]) -> bool {
         use quirks::{
             consists_of_vulgar_fractions_or_emojis, replacements_contain_dashed,
             replacements_contain_dashless,
         };
 
-        if self.allow_emojis && consists_of_vulgar_fractions_or_emojis(&word) {
+        if self.allow_emojis && consists_of_vulgar_fractions_or_emojis(word) {
             log::trace!(target: "quirks", "Found emoji or vulgar fraction character, treating {word} as ok");
-            return;
+            return true;
         }
-        if self.allow_concatenated && replacements_contain_dashless(&word, &replacements) {
+        if self.allow_concatenated && replacements_contain_dashless(word, replacements) {
             log::trace!(target: "quirks", "Found dashless word in replacement suggestions, treating {word} as ok");
-            return;
+            return true;
         }
-        if self.allow_dashed && replacements_contain_dashed(&word, &replacements) {
+        if self.allow_dashed && replacements_contain_dashed(word, replacements) {
             log::trace!(target: "quirks", "Found dashed word in replacement suggestions, treating {word} as ok");
-            return;
+            return true;
         }
+        false
+    }
+
+    /// Report `word` as misspelled at every span `range` maps to.
+    fn push_spelling_suggestions(
+        &self,
+        detector: Detector,
+        word: String,
+        range: crate::Range,
+        replacements: Vec<String>,
+        acc: &mut Vec<Suggestion<'s>>,
+    ) {
         for (range, span) in self.plain.find_spans(range) {
             acc.push(Suggestion {
                 detector,

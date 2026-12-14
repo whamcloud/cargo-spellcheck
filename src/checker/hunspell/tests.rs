@@ -424,3 +424,43 @@ fn hunspell_binding_is_sane() {
         }
     }
 }
+
+#[test]
+fn cached_verdicts_reproduce_uncached_suggestions() {
+    let dictionary = TestDictionary::new();
+    let documents = crate::Documentation::load_from_str(
+        ContentOrigin::TestEntityRust,
+        "/// Test yet Tset.\n///\n/// Tset Tesst yet.\nstruct Example;",
+        true,
+        false,
+    );
+    let (origin, chunks) = documents.iter().next().unwrap();
+    let summarize = |suggestions: Vec<Suggestion<'_>>| {
+        suggestions
+            .into_iter()
+            .map(|s| (s.range, s.span, s.checked_word, s.replacements))
+            .collect::<Vec<_>>()
+    };
+
+    let checker = HunspellChecker::new(&dictionary.config()).unwrap();
+    let first = summarize(checker.check(origin, chunks).unwrap());
+    // Every distinct word now has a verdict, so this run is served from it.
+    for word in ["Test", "yet"] {
+        assert_matches::assert_matches!(checker.verdicts.get(word), Some(Verdict::Accepted));
+    }
+    for word in ["Tset", "Tesst"] {
+        assert_matches::assert_matches!(checker.verdicts.get(word), Some(Verdict::Rejected(_)));
+    }
+    let cached = summarize(checker.check(origin, chunks).unwrap());
+    let fresh = summarize(
+        HunspellChecker::new(&dictionary.config())
+            .unwrap()
+            .check(origin, chunks)
+            .unwrap(),
+    );
+
+    // `Tset` twice, `Tesst` once.
+    assert_eq!(first.len(), 3, "{first:?}");
+    assert_eq!(first, cached);
+    assert_eq!(first, fresh);
+}

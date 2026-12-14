@@ -18,10 +18,13 @@ use crate::{
 };
 
 use nlprule::Tokenizer;
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use hunspell_rs::{CheckResult, Hunspell};
 
@@ -186,9 +189,71 @@ impl Drop for MergedDictionary {
     }
 }
 
+/// Outcome of checking a single word, after the quirks have been applied.
+#[derive(Clone, Debug)]
+enum Verdict {
+    /// Found in a dictionary, or accepted by one of the quirks.
+    Accepted,
+    /// Rejected, with the replacements Hunspell offered.
+    Rejected(Arc<Vec<String>>),
+}
+
+const VERDICT_CACHE_SHARDS: usize = 32;
+
+/// Memoizes [`Verdict`]s per word across all chunks and files of a run.
+///
+/// The verdict for a word depends only on the word and the checker's
+/// dictionaries and quirks, which are fixed for the lifetime of a checker
+/// (reloading dictionaries builds a new checker, and with it a new cache).
+/// The same words recur across a workspace thousands of times, and every
+/// `check` and `suggest` serializes on the engine's mutex, with `suggest`
+/// dominating the run time. So each runs at most once per distinct word.
+/// Sharded to keep lock contention between rayon workers low.
+///
+/// Backend errors are never cached: they propagate before an insert.
+struct VerdictCache {
+    hasher: RandomState,
+    shards: Vec<RwLock<HashMap<String, Verdict>>>,
+}
+
+impl VerdictCache {
+    fn new() -> Self {
+        Self {
+            hasher: RandomState::new(),
+            shards: (0..VERDICT_CACHE_SHARDS)
+                .map(|_| RwLock::new(HashMap::new()))
+                .collect(),
+        }
+    }
+
+    fn shard(&self, word: &str) -> &RwLock<HashMap<String, Verdict>> {
+        let idx = self.hasher.hash_one(word) as usize % VERDICT_CACHE_SHARDS;
+        &self.shards[idx]
+    }
+
+    fn get(&self, word: &str) -> Option<Verdict> {
+        self.shard(word)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(word)
+            .cloned()
+    }
+
+    /// Two workers racing on the same word both compute a verdict; the last
+    /// insert wins. Both are valid answers for that word (they only differ if
+    /// Hunspell's suggestion time limit cut one of them short).
+    fn insert(&self, word: &str, verdict: Verdict) {
+        self.shard(word)
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(word.to_owned(), verdict);
+    }
+}
+
 #[derive(Clone)]
 pub struct HunspellCheckerInner {
     hunspell: HunspellSafe,
+    verdicts: Arc<VerdictCache>,
     transform_regex: Vec<WrappedRegex>,
     allow_concatenated: bool,
     allow_dashed: bool,
@@ -312,6 +377,7 @@ impl HunspellCheckerInner {
         log::debug!("Dictionary setup completed successfully.");
         Ok(Self {
             hunspell,
+            verdicts: Arc::new(VerdictCache::new()),
             transform_regex,
             allow_concatenated,
             allow_dashed,
@@ -404,7 +470,7 @@ impl Checker for HunspellChecker {
                     continue 'tokenization;
                 }
                 if self.transform_regex.is_empty() {
-                    obtain_suggestions(&context, hunspell, word, range, &mut acc)?;
+                    obtain_suggestions(&context, hunspell, &self.verdicts, word, range, &mut acc)?;
                 } else {
                     match transform(&self.transform_regex[..], word.as_str(), range.clone()) {
                         Transformed::Fragments(word_fragments) => {
@@ -412,6 +478,7 @@ impl Checker for HunspellChecker {
                                 obtain_suggestions(
                                     &context,
                                     hunspell,
+                                    &self.verdicts,
                                     word_fragment.to_owned(),
                                     range,
                                     &mut acc,
@@ -422,6 +489,7 @@ impl Checker for HunspellChecker {
                             obtain_suggestions(
                                 &context,
                                 hunspell,
+                                &self.verdicts,
                                 word.to_owned(),
                                 range,
                                 &mut acc,
@@ -439,27 +507,55 @@ impl Checker for HunspellChecker {
 fn obtain_suggestions<'s>(
     context: &SuggestionContext<'_, 's>,
     hunspell: &HunspellSafe,
+    verdicts: &VerdictCache,
     word: String,
     range: Range,
     acc: &mut Vec<Suggestion<'s>>,
 ) -> Result<()> {
     log::trace!("Checking {word} in {range:?}..");
 
-    match hunspell.check(&word)? {
-        CheckResult::MissingInDictionary => {
-            log::trace!("No match for word (plain range: {range:?}): >{word}<");
-            // get rid of single character suggestions
-            let replacements =
-                Vec::from_iter(hunspell.suggest(&word)?.into_iter().filter(|x| x.len() > 1));
-            // single char suggestions tend to be useless
-
-            log::debug!(target: "hunspell", "{word} --{{suggest}}--> {replacements:?}");
-
-            context.append_spelling_suggestions(Detector::Hunspell, word, range, replacements, acc);
+    let replacements = match verdicts.get(&word) {
+        Some(Verdict::Accepted) => return Ok(()),
+        Some(Verdict::Rejected(replacements)) => replacements,
+        None => {
+            let verdict = judge(context, hunspell, &word, &range)?;
+            verdicts.insert(&word, verdict.clone());
+            match verdict {
+                Verdict::Accepted => return Ok(()),
+                Verdict::Rejected(replacements) => replacements,
+            }
         }
-        CheckResult::FoundInDictionary => {
-            log::trace!("Found a match for word (plain range: {range:?}): >{word}<",);
-        }
-    }
+    };
+    context.push_spelling_suggestions(
+        Detector::Hunspell,
+        word,
+        range,
+        replacements.as_ref().clone(),
+        acc,
+    );
     Ok(())
+}
+
+/// Decide on `word` with the dictionaries and the quirks.
+fn judge(
+    context: &SuggestionContext<'_, '_>,
+    hunspell: &HunspellSafe,
+    word: &str,
+    range: &Range,
+) -> Result<Verdict> {
+    if let CheckResult::FoundInDictionary = hunspell.check(word)? {
+        log::trace!("Found a match for word (plain range: {range:?}): >{word}<",);
+        return Ok(Verdict::Accepted);
+    }
+    log::trace!("No match for word (plain range: {range:?}): >{word}<");
+    // get rid of single character suggestions
+    let replacements = Vec::from_iter(hunspell.suggest(word)?.into_iter().filter(|x| x.len() > 1));
+    // single char suggestions tend to be useless
+
+    log::debug!(target: "hunspell", "{word} --{{suggest}}--> {replacements:?}");
+
+    if context.accepted_by_quirks(word, &replacements) {
+        return Ok(Verdict::Accepted);
+    }
+    Ok(Verdict::Rejected(Arc::new(replacements)))
 }
