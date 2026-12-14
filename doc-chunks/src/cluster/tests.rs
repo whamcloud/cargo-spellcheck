@@ -1293,6 +1293,25 @@ struct ConditionalGuide;"#
     });
 }
 
+/// An attribute that cannot contribute documentation never skips its owner, however dense.
+#[test]
+fn dense_non_documentation_attribute_keeps_owner_documentation() {
+    let responses = r#"(status = StatusCode::OK, description = "Ok", body = Vec<Item>, example = json!(Item {code: 1, message: "Message".to_string()})),"#
+        .repeat(8);
+    let source = format!(
+        r#"/// Handler documentation.
+#[utoipa::path(get, path = "/items", responses({responses}), tag = ITEM_TAG)]
+async fn list_items() {{}}
+
+/// Raw handler documentation.
+#[r#serde(rename = "item", deny_unknown_fields, default = "Item::default", with = "a::b")]
+#[path::doc(a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8, i = 9, j = 10, k = 11)]
+struct Item;"#
+    );
+    let expected_texts = ["Handler documentation.", "Raw handler documentation."];
+    assert_documentation(&source, &expected_texts);
+}
+
 /// Run abort-prone extraction on a bounded child process with a fixed small thread stack.
 fn small_stack_probe(test_name: &str, probe: fn()) {
     let child_marker = "DOC_CHUNKS_STACK_PROBE";

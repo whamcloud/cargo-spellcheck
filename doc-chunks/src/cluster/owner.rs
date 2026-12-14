@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use proc_macro2::{Group, TokenTree};
+use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 
 use super::attributes::{inclusive_span, DocAssignment, DocAttribute, SpannedPredicate};
@@ -145,6 +146,20 @@ impl OwnerDocumentation {
         start: proc_macro2::Span,
         group: Group,
     ) -> Result<()> {
+        // Only `doc`, `cfg` and `cfg_attr` contribute documentation; any other attribute is
+        // an intervening attribute whatever its contents, so it is neither bounded nor parsed.
+        let mut path = group.stream().into_iter();
+        let documentation_attribute = match (path.next(), path.next()) {
+            (Some(TokenTree::Ident(ident)), next) => {
+                matches!(ident.unraw().to_string().as_str(), "doc" | "cfg" | "cfg_attr")
+                    && !matches!(next, Some(TokenTree::Punct(punct)) if punct.as_char() == ':')
+            }
+            _ => false,
+        };
+        if !documentation_attribute {
+            self.intervening_attribute = true;
+            return Ok(());
+        }
         if let Some(limit) = attribute_parsing_limit(&group.stream()) {
             let mut warning = limit.warning();
             warning.span = inclusive_span(group.span());
