@@ -227,22 +227,28 @@ impl std::hash::Hash for TrimmedLiteral {
 
 /// Return a source line without its terminator and its preferred newline style.
 /// An unterminated final line inherits the nearest preceding physical terminator.
-fn source_line_with_delimiter(content: &str, line: usize) -> Option<(&str, Option<LineDelimiter>)> {
-    let mut previous_delimiter = None;
-    for (index, source_line) in content.split_inclusive('\n').enumerate() {
-        let (text, delimiter) = if let Some(text) = source_line.strip_suffix("\r\n") {
+fn source_line_with_delimiter<'a>(
+    content: &util::SourceIndex<'a>,
+    line: usize,
+) -> Option<(&'a str, Option<LineDelimiter>)> {
+    fn split(source_line: &str) -> (&str, Option<LineDelimiter>) {
+        if let Some(text) = source_line.strip_suffix("\r\n") {
             (text, Some(LineDelimiter::CrLf))
         } else if let Some(text) = source_line.strip_suffix('\n') {
             (text, Some(LineDelimiter::Lf))
         } else {
             (source_line, None)
-        };
-        if index + 1 == line {
-            return Some((text, delimiter.or(previous_delimiter)));
         }
-        previous_delimiter = delimiter.or(previous_delimiter);
     }
-    None
+    let (text, delimiter) = split(content.line_inclusive(line)?);
+    // Only the last line can lack a terminator, so the closest preceding
+    // delimiter is the one of the line right before it.
+    let delimiter = delimiter.or_else(|| {
+        line.checked_sub(1)
+            .and_then(|previous| content.line_inclusive(previous))
+            .and_then(|previous| split(previous).1)
+    });
+    Some((text, delimiter))
 }
 
 /// Adjust the provided span by a number of `pre` and `post` characters.
@@ -281,7 +287,7 @@ fn trim_span(content: &str, span: &mut Span, pre: usize, post: usize) {
 /// `#[doc=".."]` and `/// ..` comment variants, and for one, and the span can't
 /// cover both correctly.
 fn detect_comment_variant(
-    content: &str,
+    content: &util::SourceIndex<'_>,
     rendered: &String,
     mut span: Span,
 ) -> Result<(CommentVariant, Span, usize, usize)> {
@@ -295,9 +301,7 @@ fn detect_comment_variant(
             column: span.start.column.saturating_sub(1),
         },
     };
-    let prefix = util::load_span_from(content.as_bytes(), prefix_span)?
-        .trim_start()
-        .to_string();
+    let prefix = content.load_span(prefix_span)?.trim_start().to_string();
 
     let (variant, span, pre, post) = if rendered.starts_with("///") || rendered.starts_with("//!") {
         let pre = 3; // `///`
@@ -339,12 +343,12 @@ fn detect_comment_variant(
 
         #[cfg(debug_assertions)]
         {
-            let raw = util::load_span_from(&mut content.as_bytes(), orig)?;
+            let raw = content.load_span(orig)?;
             // Empty content has a reversed inclusive span, which cannot be read.
             let adjusted_len = if rendered.len() == pre + post {
                 0
             } else {
-                util::load_span_from(&mut content.as_bytes(), span)?.len()
+                content.load_span(span)?.len()
             };
 
             // we know pre and post only consist of single byte characters
@@ -408,7 +412,13 @@ fn detect_comment_variant(
 
 impl TrimmedLiteral {
     /// Load a literal directly from its source span without interpreting escapes.
-    pub(crate) fn load_from(content: &str, mut span: Span) -> Result<Self> {
+    pub(crate) fn load_from(content: &str, span: Span) -> Result<Self> {
+        Self::load_from_index(&util::SourceIndex::new(content), span)
+    }
+
+    /// Like [`Self::load_from`], but reuses a [`util::SourceIndex`] built
+    /// once for the whole file, so the cost does not grow with file size.
+    pub(crate) fn load_from_index(content: &util::SourceIndex<'_>, mut span: Span) -> Result<Self> {
         // let rendered = literal.to_string();
         // produces pretty unusable garabage, since it modifies the content of `///`
         // comments which could contain " which will be escaped
@@ -420,7 +430,7 @@ impl TrimmedLiteral {
         // proc_macro2 ends are exclusive; our source spans are inclusive.
         span.end.column = span.end.column.saturating_sub(1);
 
-        let mut rendered = util::load_span_from(content.as_bytes(), span)?;
+        let mut rendered = content.load_span(span)?.to_owned();
         let source_line = source_line_with_delimiter(content, span.start.line);
         let preferred_line_delimiter = source_line.and_then(|(_, delimiter)| delimiter);
         if rendered.starts_with("///") || rendered.starts_with("//!") {
@@ -503,8 +513,11 @@ impl TrimmedLiteral {
             post,
             len_in_chars: content_chars_len - pre - post,
             len_in_bytes: content.len() - pre - post,
-            preferred_line_delimiter: source_line_with_delimiter(content, 1)
-                .and_then(|(_, delimiter)| delimiter),
+            preferred_line_delimiter: source_line_with_delimiter(
+                &util::SourceIndex::new(content),
+                1,
+            )
+            .and_then(|(_, delimiter)| delimiter),
         })
     }
 }

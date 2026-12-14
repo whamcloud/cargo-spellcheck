@@ -10,10 +10,11 @@ use super::owner::OwnerDocumentation;
 use super::scope::{completed_group, item_body_scope, OwnerRecovery, ScopeContext};
 use super::ExtractionWarning;
 use crate::errors::Result;
+use crate::util::SourceIndex;
 use crate::{CfgBudget, LiteralSet};
 
 pub(super) fn parse(
-    source: &str,
+    source: &SourceIndex<'_>,
     stream: TokenStream,
     sets: &mut Vec<LiteralSet>,
     warnings: &mut Vec<ExtractionWarning>,
@@ -34,7 +35,7 @@ pub(super) fn parse(
 }
 
 struct Parser<'a> {
-    source: &'a str,
+    source: &'a SourceIndex<'a>,
     sets: &'a mut Vec<LiteralSet>,
     warnings: &'a mut Vec<ExtractionWarning>,
     budget: CfgBudget,

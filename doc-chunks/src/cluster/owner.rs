@@ -10,6 +10,7 @@ use super::limits::attribute_parsing_limit;
 use super::{ExtractionWarning, ExtractionWarningKind};
 use crate::cfg::{project, Predicate, ProjectionSite};
 use crate::errors::Result;
+use crate::util::SourceIndex;
 use crate::{CfgBudget, LiteralSet, Span, TrimmedLiteral};
 
 /// A source-backed fragment whose unknown content suppresses only selected cfg alternatives.
@@ -30,10 +31,10 @@ impl DocFragment {
 }
 
 impl DocAssignment {
-    fn into_fragment(self, source: &str) -> Result<Option<DocFragment>> {
+    fn into_fragment(self, source: &SourceIndex<'_>) -> Result<Option<DocFragment>> {
         match self {
             Self::LitStr(literal) | Self::AttributedLitStr(literal) => {
-                TrimmedLiteral::load_from(source, Span::from(literal.span()))
+                TrimmedLiteral::load_from_index(source, Span::from(literal.span()))
                     .map(|literal| Some(DocFragment::Literal(literal)))
             }
             Self::Macro(mac) => Ok(Some(DocFragment::UnexpandedMacro(inclusive_span(mac.span())))),
@@ -140,7 +141,7 @@ impl OwnerDocumentation {
 
     pub(super) fn append_attribute_tokens(
         &mut self,
-        source: &str,
+        source: &SourceIndex<'_>,
         start: proc_macro2::Span,
         group: Group,
     ) -> Result<()> {
@@ -186,7 +187,7 @@ impl OwnerDocumentation {
 
     fn append_attribute(
         &mut self,
-        source: &str,
+        source: &SourceIndex<'_>,
         attribute_span: Span,
         attribute: DocAttribute,
         guard: &GuardContext,
@@ -201,8 +202,7 @@ impl OwnerDocumentation {
                             && attribute_span.start.line == span.start().line
                             && attribute_span.end.line == span.end().line
                             && source
-                                .lines()
-                                .nth(attribute_span.start.line.saturating_sub(1))
+                                .line(attribute_span.start.line.max(1))
                                 .is_some_and(|line| {
                                     line.chars()
                                         .take(attribute_span.start.column)

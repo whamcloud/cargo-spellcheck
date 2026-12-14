@@ -115,15 +115,8 @@ pub fn iter_with_line_column(
     iter_with_line_column_from(s, LineColumn { line: 1, column: 0 })
 }
 
-/// Extract `span` from a `Read`-able source as `String`.
-///
-/// # Errors
-/// Returns an Error if `span` describes a impossible range.
-pub fn load_span_from<R>(mut source: R, span: Span) -> Result<String>
-where
-    R: Read,
-{
-    log::trace!("Loading {span:?} from source");
+/// Validate that `span` describes a possible range.
+fn validate_span(span: &Span) -> Result<()> {
     if span.start.line < 1 {
         return Err(Error::Span(
             "Lines are 1-indexed, can't be less than 1".to_string(),
@@ -139,25 +132,136 @@ where
             "Column range would be negative, bail".to_string(),
         ));
     }
+    Ok(())
+}
+
+/// A source text with a precomputed table of line start offsets.
+///
+/// Resolving a [`Span`] or a line against the index costs a table lookup
+/// plus a walk over the characters of the lines involved, instead of a walk
+/// over the whole text up to that point. Build it once per file and reuse it
+/// for every span in that file.
+///
+/// Lines and columns follow the same convention as
+/// [`iter_with_line_column`]: lines are 1-indexed and split on `\n` only,
+/// columns count characters from 0, and the `\n` itself sits at the column
+/// after the last character of its line.
+#[derive(Debug, Clone)]
+pub struct SourceIndex<'a> {
+    source: &'a str,
+    /// Byte offset of the first byte of each line, `line_starts[0] == 0`.
+    line_starts: Vec<usize>,
+}
+
+impl<'a> SourceIndex<'a> {
+    pub fn new(source: &'a str) -> Self {
+        let mut line_starts = Vec::with_capacity(source.len() / 32 + 1);
+        line_starts.push(0);
+        line_starts.extend(memchr::memchr_iter(b'\n', source.as_bytes()).map(|i| i + 1));
+        Self {
+            source,
+            line_starts,
+        }
+    }
+
+    /// The indexed source text.
+    pub fn as_str(&self) -> &'a str {
+        self.source
+    }
+
+    /// Byte range of the 1-indexed `line`, including its trailing `\n`, if any.
+    ///
+    /// A line exists iff it has at least one byte, matching
+    /// `str::split_inclusive('\n')` and `str::lines()`.
+    fn line_range(&self, line: usize) -> Option<std::ops::Range<usize>> {
+        let line_start = *self.line_starts.get(line.checked_sub(1)?)?;
+        if line_start >= self.source.len() {
+            return None;
+        }
+        let line_end = self
+            .line_starts
+            .get(line)
+            .copied()
+            .unwrap_or(self.source.len());
+        Some(line_start..line_end)
+    }
+
+    /// The 1-indexed `line` including its trailing `\n`, if any. Equivalent
+    /// to `source.split_inclusive('\n').nth(line - 1)`.
+    pub fn line_inclusive(&self, line: usize) -> Option<&'a str> {
+        self.line_range(line).map(|range| &self.source[range])
+    }
+
+    /// The 1-indexed `line` without its `\n` or `\r\n` terminator.
+    /// Equivalent to `source.lines().nth(line - 1)`.
+    pub fn line(&self, line: usize) -> Option<&'a str> {
+        self.line_inclusive(line).map(|line| {
+            line.strip_suffix('\n')
+                .map(|line| line.strip_suffix('\r').unwrap_or(line))
+                .unwrap_or(line)
+        })
+    }
+
+    /// Byte offset of the first character whose position is at or after
+    /// `lc`, or the source length if there is none.
+    fn byte_offset(&self, lc: LineColumn) -> usize {
+        let line_idx = match lc.line.checked_sub(1) {
+            Some(line_idx) => line_idx,
+            None => return 0,
+        };
+        let line_start = match self.line_starts.get(line_idx) {
+            Some(&line_start) => line_start,
+            None => return self.source.len(),
+        };
+        let line_end = self
+            .line_starts
+            .get(line_idx + 1)
+            .copied()
+            .unwrap_or(self.source.len());
+        // includes the trailing `\n`, if any
+        let line = &self.source[line_start..line_end];
+        line.char_indices()
+            .nth(lc.column)
+            .map(|(byte_offset, _c)| line_start + byte_offset)
+            .unwrap_or(line_end)
+    }
+
+    /// Extract `span` (inclusive on both ends) as a `&str`.
+    ///
+    /// # Errors
+    /// Returns an Error if `span` describes a impossible range.
+    pub fn load_span(&self, span: Span) -> Result<&'a str> {
+        validate_span(&span)?;
+        let start = self.byte_offset(span.start);
+        let end = self.byte_offset(LineColumn {
+            line: span.end.line,
+            column: span.end.column.saturating_add(1),
+        });
+        Ok(&self.source[start..end.max(start)])
+    }
+}
+
+/// Extract `span` from a `Read`-able source as `String`.
+///
+/// Reads the whole source on every call. To extract many spans from the same
+/// text, build a [`SourceIndex`] once and call [`SourceIndex::load_span`].
+///
+/// # Errors
+/// Returns an Error if `span` describes a impossible range.
+pub fn load_span_from<R>(mut source: R, span: Span) -> Result<String>
+where
+    R: Read,
+{
+    log::trace!("Loading {span:?} from source");
+    validate_span(&span)?;
     let mut s = String::with_capacity(256);
     source
         .read_to_string(&mut s)
         .expect("Must read successfully");
 
-    let extraction = iter_with_line_column(s.as_str())
-        .skip_while(|(_c, _byte_offset, _idx, cursor)| {
-            cursor.line < span.start.line
-                || (cursor.line == span.start.line && cursor.column < span.start.column)
-        })
-        .take_while(|(_c, _byte_offset, _idx, cursor)| {
-            cursor.line < span.end.line
-                || (cursor.line == span.end.line && cursor.column <= span.end.column)
-        })
-        .fuse()
-        .map(|(c, _byte_offset, _idx, _cursor)| c)
-        .collect::<String>();
-    // log::trace!("Loading {range:?} from line >{line}<");
-    Ok(extraction)
+    SourceIndex::new(s.as_str())
+        .load_span(span)
+        .map(ToOwned::to_owned)
 }
 
 /// Extract span from a file as `String`.

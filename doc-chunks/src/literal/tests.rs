@@ -256,7 +256,7 @@ fn variant_detect() {
     let content = r###"#[doc=r"foo"]"###.to_owned();
     let rendered = r##"r"foo""##.to_owned();
     assert_matches!(
-    detect_comment_variant(content.as_str(), &rendered, Span{
+    detect_comment_variant(&util::SourceIndex::new(content.as_str()), &rendered, Span{
         start: LineColumn {
             line: 1,
             column: 6,
@@ -310,3 +310,49 @@ block_comment_test!(
 mood
 */"
 );
+
+/// The linear scan `source_line_with_delimiter` used before `SourceIndex`.
+fn source_line_with_delimiter_reference(
+    content: &str,
+    line: usize,
+) -> Option<(&str, Option<LineDelimiter>)> {
+    let mut previous_delimiter = None;
+    for (index, source_line) in content.split_inclusive('\n').enumerate() {
+        let (text, delimiter) = if let Some(text) = source_line.strip_suffix("\r\n") {
+            (text, Some(LineDelimiter::CrLf))
+        } else if let Some(text) = source_line.strip_suffix('\n') {
+            (text, Some(LineDelimiter::Lf))
+        } else {
+            (source_line, None)
+        };
+        if index + 1 == line {
+            return Some((text, delimiter.or(previous_delimiter)));
+        }
+        previous_delimiter = delimiter.or(previous_delimiter);
+    }
+    None
+}
+
+#[test]
+fn source_line_with_delimiter_matches_reference() {
+    for content in [
+        "",
+        "a",
+        "a\n",
+        "a\nb",
+        "a\r\nb",
+        "a\r\nb\r\n",
+        "a\nb\r\nc",
+        "\n\r\n\n",
+        "ä\r\nö",
+    ] {
+        let index = util::SourceIndex::new(content);
+        for line in 0..6 {
+            assert_eq!(
+                source_line_with_delimiter(&index, line),
+                source_line_with_delimiter_reference(content, line),
+                "line {line} in {content:?}"
+            );
+        }
+    }
+}

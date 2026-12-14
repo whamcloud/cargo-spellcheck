@@ -66,7 +66,7 @@ impl Clusters {
     /// leading inner docs while keeping crate docs and child items independent.
     pub fn parse_token_tree(&mut self, source: &str, stream: TokenStream) -> Result<()> {
         parser::parse(
-            source,
+            &crate::util::SourceIndex::new(source),
             stream,
             &mut self.set,
             &mut self.warnings,

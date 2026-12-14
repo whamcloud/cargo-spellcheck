@@ -139,3 +139,122 @@ fn range_bytes_to_chars_many() {
         vec![0..0, 1..3]
     );
 }
+
+/// The char-walk extraction `load_span_from` used before `SourceIndex`.
+fn load_span_reference(s: &str, span: Span) -> String {
+    iter_with_line_column(s)
+        .skip_while(|(_c, _byte_offset, _idx, cursor)| {
+            cursor.line < span.start.line
+                || (cursor.line == span.start.line && cursor.column < span.start.column)
+        })
+        .take_while(|(_c, _byte_offset, _idx, cursor)| {
+            cursor.line < span.end.line
+                || (cursor.line == span.end.line && cursor.column <= span.end.column)
+        })
+        .map(|(c, _byte_offset, _idx, _cursor)| c)
+        .collect()
+}
+
+const SOURCE_INDEX_SAMPLES: &[&str] = &[
+    "",
+    "a",
+    "abc\n",
+    "abc\ndef",
+    "\n\n\n",
+    "/// 🕱™🐡 doc\n///\n/// Füße\nfn x() {}\n",
+    "line one\r\nline two\r\n\r\nlast",
+    "ä\nöü\n\nß🐡x\n",
+];
+
+#[test]
+fn source_index_matches_reference_extraction() {
+    for source in SOURCE_INDEX_SAMPLES {
+        let index = SourceIndex::new(source);
+        let lines = source.split('\n').count() + 2;
+        let max_col = source
+            .split('\n')
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(0)
+            + 2;
+        for start_line in 1..=lines {
+            for start_col in 0..=max_col {
+                for end_line in start_line..=lines {
+                    for end_col in 0..=max_col {
+                        if end_line == start_line && end_col < start_col {
+                            continue;
+                        }
+                        let span = Span {
+                            start: LineColumn {
+                                line: start_line,
+                                column: start_col,
+                            },
+                            end: LineColumn {
+                                line: end_line,
+                                column: end_col,
+                            },
+                        };
+                        let expected = load_span_reference(source, span);
+                        assert_eq!(
+                            index.load_span(span).unwrap(),
+                            expected,
+                            "{span:?} in {source:?}"
+                        );
+                        assert_eq!(
+                            load_span_from(source.as_bytes(), span).unwrap(),
+                            expected,
+                            "{span:?} in {source:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn source_index_lines_match_std() {
+    for source in SOURCE_INDEX_SAMPLES {
+        let index = SourceIndex::new(source);
+        let lines = source.split('\n').count() + 2;
+        for line in 0..=lines {
+            let nth = line.checked_sub(1);
+            assert_eq!(
+                index.line_inclusive(line),
+                nth.and_then(|nth| source.split_inclusive('\n').nth(nth)),
+                "line {line} in {source:?}"
+            );
+            assert_eq!(
+                index.line(line),
+                nth.and_then(|nth| source.lines().nth(nth)),
+                "line {line} in {source:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn source_index_rejects_impossible_spans() {
+    let index = SourceIndex::new("abc\ndef\n");
+    let lc = |line, column| LineColumn { line, column };
+    for span in [
+        Span {
+            start: lc(0, 0),
+            end: lc(1, 0),
+        },
+        Span {
+            start: lc(2, 0),
+            end: lc(1, 0),
+        },
+        Span {
+            start: lc(1, 2),
+            end: lc(1, 1),
+        },
+    ] {
+        assert!(index.load_span(span).is_err(), "{span:?}");
+        assert!(
+            load_span_from("abc\ndef\n".as_bytes(), span).is_err(),
+            "{span:?}"
+        );
+    }
+}
