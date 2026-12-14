@@ -10,6 +10,7 @@ use crate::errors::*;
 
 use fs_err as fs;
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn cwd() -> Result<PathBuf> {
@@ -403,23 +404,157 @@ fn handle_manifest<P: AsRef<Path>>(
     Ok(acc)
 }
 
+/// A file discovered as a candidate for checking.
+#[derive(Debug, Clone)]
+enum Extraction {
+    Manifest(PathBuf),
+    Missing(PathBuf),
+    Source(PathBuf),
+    Markdown(PathBuf),
+}
+
+/// Classify a file by its name, `None` if it is not a file type we check.
+fn classify_file(path: PathBuf) -> Option<Extraction> {
+    if path.file_name() == Some(OsStr::new("Cargo.toml")) {
+        return Some(Extraction::Manifest(path));
+    }
+    match path.extension() {
+        Some(extension) if extension == "md" => Some(Extraction::Markdown(path)),
+        Some(extension) if extension == "rs" => Some(Extraction::Source(path)),
+        _ => {
+            // This branch is commonly entered when ran on a non-cargo
+            // path.
+            // Potentially become mdbook aware
+            // <https://github.com/drahnr/cargo-spellcheck/issues/273>
+            log::debug!(
+                "Unknown file type encountered, skipping path: {}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+/// How deep to descend into a directory when walking it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalkDepth {
+    /// Only the direct children of the directory.
+    DirectChildren,
+    /// All descendants of the directory.
+    Unlimited,
+}
+
+impl WalkDepth {
+    /// The maximum depth as understood by [`ignore::WalkBuilder::max_depth`].
+    fn max_depth(self) -> Option<usize> {
+        match self {
+            Self::DirectChildren => Some(1),
+            Self::Unlimited => None,
+        }
+    }
+}
+
+/// Discover files by walking the given roots, following `.gitignore` rules.
+///
+/// Intended for trees where Cargo manifests and module declarations do not
+/// describe the set of files to check, e.g. when generated or temporary
+/// Markdown files live next to the sources and must be skipped. Every `.rs`
+/// and `.md` file that is not ignored is checked; manifests are not resolved
+/// for their products, so `Cargo.toml` files themselves are dropped.
+fn discover_following_gitignore(
+    roots: VecDeque<PathBuf>,
+    depth: WalkDepth,
+) -> impl Iterator<Item = Extraction> {
+    roots.into_iter().flat_map(move |root| {
+        ignore::WalkBuilder::new(root)
+            .git_ignore(true)
+            .max_depth(depth.max_depth())
+            .same_file_system(true)
+            .skip_stdout(true)
+            .build()
+            .filter_map(|entry| match entry {
+                Ok(entry) => Some(entry),
+                Err(err) => {
+                    log::warn!("Skipping a path, walking it failed: {err}");
+                    None
+                }
+            })
+            .filter(|entry| {
+                entry
+                    .file_type()
+                    .is_some_and(|file_type| file_type.is_file())
+            })
+            .filter_map(|entry| classify_file(entry.into_path()))
+            .filter(|extraction| !matches!(extraction, Extraction::Manifest(_)))
+    })
+}
+
+/// Discover files by resolving Cargo manifests found in the given roots, or
+/// by listing directories without one.
+///
+/// With `recurse`, directories without a manifest are descended into.
+/// Otherwise only their direct child files are considered.
+fn discover_following_manifests(mut flow: VecDeque<PathBuf>, recurse: bool) -> Vec<Extraction> {
+    let mut files_to_check = Vec::with_capacity(64);
+    while let Some(path) = flow.pop_front() {
+        let Ok(meta) = path.metadata() else {
+            files_to_check.push(Extraction::Missing(path));
+            continue;
+        };
+        if meta.is_file() {
+            files_to_check.extend(classify_file(path));
+        } else if meta.is_dir() {
+            let cargo_toml = to_manifest_dir(&path).unwrap().join("Cargo.toml");
+            if cargo_toml.is_file() {
+                files_to_check.push(Extraction::Manifest(cargo_toml));
+                continue;
+            }
+            match fs::read_dir(path) {
+                Err(err) => log::warn!("Listing directory contents {err} failed"),
+                Ok(entries) => {
+                    // keep walking directories and feed the path back if
+                    // recursing is wanted, otherwise only attempt the files
+                    flow.extend(
+                        entries
+                            .flatten()
+                            .map(|entry| entry.path())
+                            .filter(|path| recurse || path.is_file()),
+                    );
+                }
+            }
+        } else {
+            files_to_check.push(Extraction::Missing(path));
+        }
+    }
+    files_to_check
+}
+
 /// Extract documentation with default relative path rendering for tests.
 #[cfg(test)]
 pub(crate) fn extract(
     paths: Vec<PathBuf>,
     recurse: bool,
+    follow_gitignore: bool,
     skip_readme: bool,
     dev_comments: bool,
     _config: &Config,
 ) -> Result<Documentation> {
     let output_paths = crate::paths::OutputPaths::new(&paths, false)?;
-    extract_with_output_paths(paths, recurse, skip_readme, dev_comments, &output_paths)
+    extract_with_output_paths(
+        paths,
+        recurse,
+        follow_gitignore,
+        skip_readme,
+        dev_comments,
+        &output_paths,
+    )
 }
 
 /// Extract all chunks from
 pub(crate) fn extract_with_output_paths(
     mut paths: Vec<PathBuf>,
     mut recurse: bool,
+    follow_gitignore: bool,
     skip_readme: bool,
     dev_comments: bool,
     output_paths: &crate::paths::OutputPaths,
@@ -431,96 +566,49 @@ pub(crate) fn extract_with_output_paths(
         recurse = true;
     }
 
-    log::debug!("Running on inputs {paths:?} / recursive={recurse}");
-
-    #[derive(Debug, Clone)]
-    enum Extraction {
-        Manifest(PathBuf),
-        Missing(PathBuf),
-        Source(PathBuf),
-        Markdown(PathBuf),
-    }
+    log::debug!(
+        "Running on inputs {paths:?} / recursive={recurse} / follow_gitignore={follow_gitignore}"
+    );
 
     // stage 1 - obtain canonical paths
-    let mut flow = VecDeque::<PathBuf>::with_capacity(32);
-    flow.extend(paths.into_iter().filter_map(|path_in| {
-        let path = if path_in.is_absolute() {
-            path_in.to_owned()
-        } else {
-            cwd.join(&path_in)
-        };
-        log::debug!("Processing {} -> {}", path_in.display(), path.display());
-        path.canonicalize().ok()
-    }));
+    let roots = paths
+        .into_iter()
+        .filter_map(|path_in| {
+            let path = if path_in.is_absolute() {
+                path_in.to_owned()
+            } else {
+                cwd.join(&path_in)
+            };
+            log::debug!("Processing {} -> {}", path_in.display(), path.display());
+            match path.canonicalize() {
+                Ok(path) => Some(path),
+                Err(err) => {
+                    log::warn!("Skipping path {}: {err}", path.display());
+                    None
+                }
+            }
+        })
+        .collect::<VecDeque<_>>();
 
-    log::debug!("Running on absolute dirs {flow:?}");
+    log::debug!("Running on absolute dirs {roots:?}");
 
     // stage 2 - check for manifest, .rs , .md files and directories
-    let mut files_to_check = Vec::with_capacity(64);
-    while let Some(path) = flow.pop_front() {
-        let x = if let Ok(meta) = path.metadata() {
-            if meta.is_file() {
-                match path.file_name().and_then(|x| x.to_str()) {
-                    Some("Cargo.toml") => Extraction::Manifest(path),
-                    Some(file_name) if file_name.ends_with(".md") => Extraction::Markdown(path),
-                    Some(file_name) if file_name.ends_with(".rs") => Extraction::Source(path),
-                    _ => {
-                        // This branch is commonly entered when ran on a non-cargo
-                        // path.
-                        // Potentially become mdbook aware
-                        // <https://github.com/drahnr/cargo-spellcheck/issues/273>
-                        log::debug!(
-                            "Unknown file type encountered, skipping path: {}",
-                            path.display()
-                        );
-                        continue;
-                    }
-                }
-            } else if meta.is_dir() {
-                let cargo_toml = to_manifest_dir(&path).unwrap().join("Cargo.toml");
-                if cargo_toml.is_file() {
-                    Extraction::Manifest(cargo_toml)
-                } else if recurse {
-                    // keep walking directories and feed the path back
-                    // if recursing is wanted
-                    // and if it doesn't contain a manifest file
-                    match fs::read_dir(path) {
-                        Err(err) => log::warn!("Listing directory contents {err} failed"),
-                        Ok(entries) => {
-                            for entry in entries.flatten() {
-                                let path = entry.path();
-                                // let's try with that path again
-                                flow.push_back(path);
-                            }
-                        }
-                    }
-                    continue;
-                } else {
-                    match fs::read_dir(path) {
-                        Err(err) => log::warn!("Listing directory contents {err} failed"),
-                        Ok(entries) => {
-                            for entry in entries.flatten() {
-                                let path = entry.path();
-                                // let's try attempt with that .rs file
-                                // if we end up here, recursion is off already
-                                if path.is_file() {
-                                    flow.push_back(path);
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-            } else {
-                Extraction::Missing(path)
-            }
+    let files_to_check = if follow_gitignore {
+        let depth = if recurse {
+            WalkDepth::Unlimited
         } else {
-            Extraction::Missing(path)
+            WalkDepth::DirectChildren
         };
-        files_to_check.push(x);
-    }
+        discover_following_gitignore(roots, depth).collect::<Vec<_>>()
+    } else {
+        discover_following_manifests(roots, recurse)
+    };
 
     log::debug!("Found a total of {} files to check ", files_to_check.len());
+
+    // When following `.gitignore`, the directory walk already found every
+    // source file, so module declarations are not followed.
+    let follow_modules = recurse && !follow_gitignore;
 
     // stage 3 - resolve the manifest products and workspaces, warn about missing
     let files_to_check = files_to_check
@@ -535,7 +623,7 @@ pub(crate) fn extract_with_output_paths(
                     "File passed as argument or listed in Cargo.toml manifest does not exist: {}",
                     missing_path.display()
                 ),
-                Extraction::Source(path) => acc.push(CheckEntity::Source(path, recurse)),
+                Extraction::Source(path) => acc.push(CheckEntity::Source(path, follow_modules)),
                 Extraction::Markdown(path) => acc.push(CheckEntity::Markdown(path)),
             }
             Ok(acc)

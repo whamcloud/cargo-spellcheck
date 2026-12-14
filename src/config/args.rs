@@ -102,6 +102,18 @@ pub struct Args {
     /// Display absolute source paths instead of paths relative to the inputs.
     pub absolute_paths: bool,
 
+    #[clap(long, global(true))]
+    /// Discover files only by walking the given directories, following
+    /// `.gitignore` rules, instead of resolving Cargo manifests and module
+    /// declarations.
+    ///
+    /// Every `.rs` and `.md` file found is checked unless ignored, which
+    /// allows excluding generated or temporary files (e.g. Markdown pulled in
+    /// by a documentation build) that live in the source tree. Combined with
+    /// `--recursive`, it descends into all subdirectories rather than
+    /// following `mod` declarations.
+    pub follow_gitignore: bool,
+
     #[clap(flatten)]
     pub verbosity: clap_verbosity_flag::Verbosity,
 
@@ -538,6 +550,7 @@ impl Args {
     /// provide a new, unified config struct.
     pub fn unified(self) -> Result<(UnifiedArgs, Config)> {
         let (config, config_path) = self.load_config()?;
+        let follow_gitignore = self.follow_gitignore;
         let unified = match self.command {
             Some(Sub::Config {
                 stdout,
@@ -571,6 +584,7 @@ impl Args {
                 dev_comments: false, // not relevant
                 skip_readme,
                 recursive,
+                follow_gitignore,
                 paths: paths.clone(),
                 exit_code_override: 1,
             },
@@ -582,6 +596,7 @@ impl Args {
                     dev_comments: common.dev_comments || config.dev_comments,
                     skip_readme: common.skip_readme || config.skip_readme,
                     recursive: common.recursive,
+                    follow_gitignore,
                     paths: common.paths.clone(),
                     exit_code_override: common.code,
                 }
@@ -596,6 +611,7 @@ impl Args {
                 dev_comments: common.dev_comments || config.dev_comments,
                 skip_readme: common.skip_readme || config.skip_readme,
                 recursive: common.recursive,
+                follow_gitignore,
                 paths: common.paths.clone(),
                 exit_code_override: common.code,
             },
@@ -628,6 +644,7 @@ pub enum UnifiedArgs {
         dev_comments: bool,
         skip_readme: bool,
         recursive: bool,
+        follow_gitignore: bool,
         paths: Vec<PathBuf>,
         exit_code_override: u8,
     },

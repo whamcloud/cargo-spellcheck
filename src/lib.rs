@@ -151,6 +151,7 @@ pub fn run(args: Args) -> Result<ExitCode> {
             action,
             paths,
             recursive,
+            follow_gitignore,
             skip_readme,
             config_path,
             dev_comments,
@@ -162,6 +163,7 @@ pub fn run(args: Args) -> Result<ExitCode> {
             let documents = traverse::extract_with_output_paths(
                 paths,
                 recursive,
+                follow_gitignore,
                 skip_readme,
                 dev_comments,
                 &output_paths,

@@ -90,6 +90,7 @@ fn unify_ops_check() {
             dev_comments,
             skip_readme,
             recursive,
+            follow_gitignore,
             paths,
             exit_code_override,
         } => {
@@ -98,6 +99,7 @@ fn unify_ops_check() {
             assert_eq!(dev_comments, true);
             assert_eq!(skip_readme, true);
             assert_eq!(recursive, false);
+            assert_eq!(follow_gitignore, false);
             assert_eq!(paths, Vec::<PathBuf>::new());
         }
     );

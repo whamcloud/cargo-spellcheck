@@ -43,7 +43,7 @@ struct Packet;"#;
     let expected_kind = doc_chunks::ExtractionWarningKind::OpaqueDocumentation;
     let expected_empty_chunk_count = 0;
     let expected_partial_chunk_count = 1;
-    let documentation = extract(paths, true, true, false, &config).unwrap();
+    let documentation = extract(paths, true, false, true, false, &config).unwrap();
     assert_eq!(documentation.warnings().len(), expected_warning_count);
     let actual_warning_origins = HashSet::<_>::from_iter(
         documentation
@@ -181,15 +181,15 @@ macro_rules! assert_hashset_eq_pretty {
 
 macro_rules! extract_test {
 
-        ($name:ident, [ $( $path:literal ),* $(,)?] + $recurse: expr => [ $( $file:literal ),* $(,)?] ) => {
+        ($name:ident, $follow_gitignore:literal, [ $( $path:literal ),* $(,)?] + $recurse: expr => [ $( $file:literal ),* $(,)?] ) => {
 
             #[test]
             fn $name() {
-                extract_test!([ $( $path ),* ] + $recurse => [ $( $file ),* ]);
+                extract_test!($follow_gitignore, [ $( $path ),* ] + $recurse => [ $( $file ),* ]);
             }
         };
 
-        ([ $( $path:literal ),* $(,)?] + $recurse: expr => [ $( $file:literal ),* $(,)?] ) => {
+        ($follow_gitignore:literal, [ $( $path:literal ),* $(,)?] + $recurse: expr => [ $( $file:literal ),* $(,)?] ) => {
             let _ = env_logger::builder()
                 .is_test(true)
                 .filter(None, log::LevelFilter::Trace)
@@ -202,6 +202,7 @@ macro_rules! extract_test {
                     )*
                 ],
                 $recurse,
+                $follow_gitignore,
                 false,
                 true,
                 &Config::default(),
@@ -229,7 +230,7 @@ macro_rules! extract_test {
 
 #[test]
 fn traverse_manifest_1() {
-    extract_test!(["Cargo.toml"] + false => [
+    extract_test!(false, ["Cargo.toml"] + false => [
         // "Cargo.toml",
         "README.md",
         "src/lib.rs",
@@ -247,11 +248,11 @@ fn traverse_manifest_1() {
     ]);
 }
 
-extract_test!(traverse_source_dir_1, ["src"] + false => [
+extract_test!(traverse_source_dir_1, false, ["src"] + false => [
         "src/lib.rs",
         "src/main.rs"]);
 
-extract_test!(traverse_source_dir_rec, ["src"] + true => [
+extract_test!(traverse_source_dir_rec, false, ["src"] + true => [
     "src/lib.rs",
     "src/main.rs",
     "src/nested/again/mod.rs",
@@ -264,7 +265,7 @@ extract_test!(traverse_source_dir_rec, ["src"] + true => [
     "src/nested/mod.rs"
 ]);
 
-extract_test!(traverse_manifest_dir_rec, ["."] + true => [
+extract_test!(traverse_manifest_dir_rec, false, ["."] + true => [
     // "Cargo.toml",
     "README.md",
     "src/lib.rs",
@@ -281,7 +282,29 @@ extract_test!(traverse_manifest_dir_rec, ["."] + true => [
     "member/procmacro/src/lib.rs",
 ]);
 
-extract_test!(traverse_manifest_rec, ["Cargo.toml"] + true => [
+extract_test!(traverse_dir_gitignore, true, ["."] + false => [
+    "README.md",
+]);
+
+extract_test!(traverse_dir_rec_gitignore, true, ["."] + true => [
+    "README.md",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/nested/again/mod.rs",
+    "src/nested/again/code.rs",
+    "src/nested/fragments/enumerate.rs",
+    "src/nested/fragments/simple.rs",
+    "src/nested/fragments.rs",
+    "src/nested/justone.rs",
+    "src/nested/justtwo.rs",
+    "src/nested/mod.rs",
+    "member/true/lib.rs",
+    "member/procmacro/src/lib.rs",
+    "member/stray.rs",
+    "member/true/README.md",
+]);
+
+extract_test!(traverse_manifest_rec, false, ["Cargo.toml"] + true => [
     // "Cargo.toml",
     "README.md",
     "src/lib.rs",
@@ -298,11 +321,11 @@ extract_test!(traverse_manifest_rec, ["Cargo.toml"] + true => [
     "member/procmacro/src/lib.rs",
 ]);
 
-extract_test!(traverse_nested_mod_rs_1, ["src/nested/mod.rs"] + false => [
+extract_test!(traverse_nested_mod_rs_1, false, ["src/nested/mod.rs"] + false => [
     "src/nested/mod.rs"
 ]);
 
-extract_test!(traverse_nested_mod_rs_rec, ["src/nested/mod.rs"] + true => [
+extract_test!(traverse_nested_mod_rs_rec, false, ["src/nested/mod.rs"] + true => [
     "src/nested/again/mod.rs",
     "src/nested/again/code.rs",
     "src/nested/fragments/enumerate.rs",
@@ -313,7 +336,7 @@ extract_test!(traverse_nested_mod_rs_rec, ["src/nested/mod.rs"] + true => [
     "src/nested/mod.rs"
 ]);
 
-extract_test!(traverse_dir_wo_manifest, ["member"] + true => [
+extract_test!(traverse_dir_wo_manifest, false, ["member"] + true => [
     "member/true/lib.rs",
     "member/true/README.md",
     // "member/true/Cargo.toml",
