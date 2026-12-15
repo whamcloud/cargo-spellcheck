@@ -87,7 +87,6 @@ glob = "0.3"
 # for the config file
 ignore = "0.4.18"
 tokio = { version = "1", features = ["full", "rt-multi-thread"] }
-futures = "0.3"
 
 uuid = { version = "1.0.0", features = ["v4"] }
 
@@ -101,7 +100,6 @@ url = { version = "2", features = ["serde"] }
 
 # dictionary lookup with affixes
 hunspell-rs = { version = "0.4.0", optional = true }
-encoding_rs = { version = "0.8.31", optional = true, features = [] }
 zspell = { version = "0.5.5", optional = true, features = ["zspell-unstable"] }
 spellbook = { version = "0.1", optional = true }
 
@@ -109,7 +107,6 @@ spellbook = { version = "0.1", optional = true }
 nlprule = { version = "=0.6.4", optional = true }
 
 # cache some expensive expansions
-xz2 = "0.1"
 sha2 = "0.10"
 bincode = "1"
 hex = "0.4"
@@ -132,7 +129,6 @@ hunspell = [
   "dep:hunspell-rs",
   "hunspell-rs?/bundled",
   "nlprules",
-  "dep:encoding_rs",
   "dep:zspell",
 ]
 zet = ["dep:zspell", "tokenizer"]
